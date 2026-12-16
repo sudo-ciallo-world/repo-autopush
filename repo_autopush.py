@@ -629,6 +629,10 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
 
 # ---------------------------------------------------------------- proof timestamps
 
+# console python (not pythonw) so the client's output can be captured; CREATE_NO_WINDOW keeps it hidden
+OTS = [os.path.join(os.path.dirname(sys.executable), "python.exe"), str(HERE / "ots_wrapper.py")]
+
+
 def stamp_heads(state: dict) -> str:
     ts = MIRROR_ROOT / "_timestamps"
     man_dir = ts / "manifests"
@@ -646,12 +650,12 @@ def stamp_heads(state: dict) -> str:
         today.write_text(body, encoding="utf-8", newline="\n")
         ots_file = today.with_suffix(".txt.ots")
         ots_file.unlink(missing_ok=True)
-        r = run([CFG["ots"], "stamp", str(today)], timeout=180)
+        r = run(OTS + ["stamp", str(today)], timeout=180)
         msg = "已盖章" if r.returncode == 0 else f"盖章失败（下次重试）：{(r.stderr or r.stdout).strip()[:150]}"
         if r.returncode != 0:
             today.unlink(missing_ok=True)
     for o in sorted(man_dir.glob("*.ots"))[-30:]:
-        run([CFG["ots"], "upgrade", str(o)], timeout=120)
+        run(OTS + ["upgrade", str(o)], timeout=120)
     if not (ts / ".git").is_dir():
         git(["init", "-b", "main"], ts)
         git(["remote", "add", "origin", f"https://github.com/{CFG['owner']}/work-timestamps.git"], ts)
