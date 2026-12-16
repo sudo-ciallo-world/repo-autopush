@@ -4,12 +4,18 @@
 The original project folders are never touched. Each project is copied file by file into
 <mirror_root>/<repo>, personal details are replaced, secrets are removed, gitleaks must come back
 clean, and only then is the mirror committed and pushed to a private repository.
-Making a repository public is never done here: run `precheck <repo>` and flip it by hand.
+Files that are adult or otherwise personal (config `personal_markers`) never go to the owner account:
+they go whole to a private repo of the same name on `personal_account`, and stray mentions are replaced.
+`audit` re-checks every mirror's whole git history each day (cached by HEAD). `publish` makes one repo public,
+only after the owner picked it by name in the three-day review and only if its audit is clean.
 
 Commands:
-  run [--dry-run] [--only NAME] [--force]   sync every project (the daily scheduled job)
+  run [--dry-run] [--only NAME] [--force]   sync every project (the daily scheduled job), then audit
   discover                                  show which folders would be picked up automatically
-  precheck REPO                             scan a mirror's whole git history before making it public
+  audit [--force]                           check every mirror's history; writes state/AUDIT.md
+  precheck REPO                             print one mirror's history check in detail
+  publish REPO [--account A]                make a repo public (only after the owner picked it)
+  squash REPO [--account A]                 replace a PRIVATE repo's history with one snapshot commit
 """
 from __future__ import annotations
 
@@ -35,7 +41,8 @@ if sys.stdout is None:  # pythonw has no console
 HERE = Path(__file__).resolve().parent
 STATE_DIR = HERE / "state"
 PRIVATE_DIR = HERE / "private"
-SANITIZER_VERSION = "1"
+SANITIZER_VERSION = "2"
+AUDIT_VERSION = "1"
 NOWIN = 0x08000000  # CREATE_NO_WINDOW; never combined with DETACHED_PROCESS
 
 CODE_EXT = {
@@ -115,16 +122,50 @@ def run(args: list[str], cwd: Path | None = None, env: dict | None = None, timeo
 
 
 GIT = shutil.which("git") or "C:/Program Files/Git/cmd/git.exe"
-GIT_ENV = dict(os.environ)
-GIT_ENV.update({
-    "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GH_PROMPT_DISABLED": "1",
-    "GIT_AUTHOR_NAME": CFG.get("author_name", "author"), "GIT_AUTHOR_EMAIL": CFG.get("author_email", "user@example.com"),
-    "GIT_COMMITTER_NAME": CFG.get("author_name", "author"), "GIT_COMMITTER_EMAIL": CFG.get("author_email", "user@example.com"),
-})
+OWNER = CFG.get("owner", "")
+PERSONAL_ACCT = CFG.get("personal_account") or ""
+PERSONAL_RX = re.compile(CFG["personal_markers"], re.I) if CFG.get("personal_markers") and PERSONAL_ACCT else None
+PERSONAL_PLACEHOLDER = CFG.get("personal_placeholder", "blockedsite")
+USERSCRIPT_META = re.compile(r"==UserScript==(.*?)==/UserScript==", re.S)
+_ENVS: dict[str, dict] = {}
 
 
-def git(args: list[str], cwd: Path, check: bool = True, timeout: int = 600) -> subprocess.CompletedProcess:
-    r = run([GIT, *args], cwd=cwd, env=GIT_ENV, timeout=timeout)
+def account_cfg(acct: str | None = None) -> dict:
+    acct = acct or OWNER
+    a = dict(CFG.get("accounts", {}).get(acct, {}))
+    a.setdefault("author_name", CFG.get("author_name", acct) if acct == OWNER else acct)
+    a.setdefault("author_email", CFG.get("author_email", "user@example.com") if acct == OWNER
+                 else f"{acct}@users.noreply.github.com")
+    return a
+
+
+def acct_env(acct: str | None = None) -> dict:
+    """git/gh environment for one GitHub account: its own gh config dir and commit identity."""
+    acct = acct or OWNER
+    if acct not in _ENVS:
+        a = account_cfg(acct)
+        env = dict(os.environ)
+        env.update({
+            "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GH_PROMPT_DISABLED": "1",
+            "GIT_AUTHOR_NAME": a["author_name"], "GIT_AUTHOR_EMAIL": a["author_email"],
+            "GIT_COMMITTER_NAME": a["author_name"], "GIT_COMMITTER_EMAIL": a["author_email"],
+        })
+        if a.get("gh_config_dir"):
+            env["GH_CONFIG_DIR"] = a["gh_config_dir"]
+        _ENVS[acct] = env
+    return _ENVS[acct]
+
+
+GIT_ENV = acct_env()
+
+
+def mirror_dir(repo: str, acct: str | None = None) -> Path:
+    acct = acct or OWNER
+    return MIRROR_ROOT / repo if acct == OWNER else MIRROR_ROOT / f"_{acct}" / repo
+
+
+def git(args: list[str], cwd: Path, check: bool = True, timeout: int = 600, acct: str | None = None) -> subprocess.CompletedProcess:
+    r = run([GIT, *args], cwd=cwd, env=acct_env(acct), timeout=timeout)
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[:300]}")
     return r
@@ -246,7 +287,7 @@ def _email_ok(addr: str) -> bool:
 class Sanitizer:
     """Generic rules live here; anything personal (names, user folder, health words) comes from private/pii.json."""
 
-    def __init__(self, pii: dict, secrets: list[str]):
+    def __init__(self, pii: dict, secrets: list[str], extra: list[tuple[str, re.Pattern, object]] | None = None):
         rules: list[tuple[str, re.Pattern, object]] = []
         if secrets:
             pat = "|".join(re.escape(s) for s in sorted(set(secrets), key=len, reverse=True))
@@ -264,6 +305,7 @@ class Sanitizer:
         rules.append(("tailnet", re.compile(r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net\b"), TAILNET_HOST))
         rules.append(("cgnat", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"), CGNAT_IP))
         rules.append(("phone", re.compile(r"\+49[\s-]?1[5-7]\d(?:[\s-]?\d){7,9}|\+86[\s-]?1[3-9]\d(?:[\s-]?\d){8}"), PHONE_PLACEHOLDER))
+        rules += extra or []
         self.rules = rules
 
     def apply(self, text: str, counts: Counter) -> str:
@@ -287,6 +329,53 @@ class Sanitizer:
                 found.append(key)
                 break
         return found
+
+
+def owner_sanitizer(pii: dict, secrets: list[str]) -> Sanitizer:
+    """Sanitizer for repos on the owner account: adult/personal site names become a neutral placeholder."""
+    extra = [("personal", PERSONAL_RX, PERSONAL_PLACEHOLDER)] if PERSONAL_RX else []
+    return Sanitizer(pii, secrets, extra)
+
+
+def personal_sanitizer(pii: dict, secrets: list[str]) -> Sanitizer:
+    """Sanitizer for the personal account's repos: the owner account's name must not show up there."""
+    extra = [("owner-link", re.compile(re.escape(OWNER), re.I), "repo-owner")] if OWNER else []
+    return Sanitizer(pii, secrets, extra)
+
+
+def is_personal_file(rel: str, text: str, proj: dict) -> bool:
+    if not PERSONAL_RX:
+        return False
+    if PERSONAL_RX.search(rel) or any(pattern_match(rel, g) for g in proj.get("personal_files", [])):
+        return True
+    m = USERSCRIPT_META.search(text[:8000])
+    if m and PERSONAL_RX.search(m.group(1)):
+        return True
+    # a file that is mostly about such a site (tests, helpers) would be a page of placeholders: move it whole
+    return len(PERSONAL_RX.findall(text)) >= int(CFG.get("personal_min_hits", 8))
+
+
+def split_md_personal(text: str) -> tuple[str, str]:
+    """Move markdown sections whose heading matches the personal markers out; return (kept, moved)."""
+    if not PERSONAL_RX:
+        return text, ""
+    keep: list[str] = []
+    moved: list[str] = []
+    cur, level, fence = keep, 0, False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        m = None if fence else re.match(r"(#{1,6})\s", line)
+        if m:
+            lv = len(m.group(1))
+            if cur is moved and lv > level:
+                pass  # subsection of a moved section
+            elif PERSONAL_RX.search(line):
+                cur, level = moved, lv
+            else:
+                cur, level = keep, 0
+        cur.append(line)
+    return "".join(keep), "".join(moved)
 
 
 def decode(b: bytes) -> tuple[str | None, str | None]:
@@ -477,16 +566,34 @@ def redact_findings(target: Path, findings: list[dict]) -> int:
     return n
 
 
-def build_staging(files, san: Sanitizer, staging: Path) -> dict:
-    if staging.exists():
-        shutil.rmtree(staging)
+def build_staging(files, san: Sanitizer, staging: Path, proj: dict | None = None,
+                  san_p: Sanitizer | None = None, staging_p: Path | None = None) -> dict:
+    """Write sanitized copies to staging; personal files (and moved markdown sections) go to staging_p."""
+    proj = proj or {}
+    for d in (staging, staging_p):
+        if d and d.exists():
+            shutil.rmtree(d)
     staging.mkdir(parents=True)
     counts: Counter = Counter()
-    used: set[str] = set()
+    used: dict[str, set[str]] = {"main": set(), "personal": set()}
     leaks: list[tuple[str, str]] = []
-    skipped = 0
-    bundled = 0
-    written = 0
+    moved_md: list[str] = []
+    skipped = bundled = written = written_p = 0
+
+    def put(tree: str, rel: str, text: str, enc: str, sz: Sanitizer, root: Path) -> None:
+        clean = sz.apply(text, counts)
+        new_rel = "/".join(sz.apply(part, counts) for part in rel.split("/"))
+        base, i = new_rel, 2
+        while new_rel.lower() in used[tree]:
+            stem, ext = os.path.splitext(base)
+            new_rel, i = f"{stem}-{i}{ext}", i + 1
+        used[tree].add(new_rel.lower())
+        for key in sz.leaks(clean) + sz.leaks(new_rel):
+            leaks.append((("[personal] " if tree == "personal" else "") + new_rel, key))
+        out = root / new_rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(encode(clean, enc))
+
     for rel, full, _size, _mt in files:
         try:
             raw = Path(full).read_bytes()
@@ -500,20 +607,21 @@ def build_staging(files, san: Sanitizer, staging: Path) -> dict:
         if max((len(line) for line in text.splitlines()), default=0) > 3000 and not rel.lower().endswith(".md"):
             bundled += 1  # minified/bundled output, not source
             continue
-        clean = san.apply(text, counts)
-        new_rel = "/".join(san.apply(part, counts) for part in rel.split("/"))
-        base, i = new_rel, 2
-        while new_rel.lower() in used:
-            stem, ext = os.path.splitext(base)
-            new_rel, i = f"{stem}-{i}{ext}", i + 1
-        used.add(new_rel.lower())
-        for key in san.leaks(clean) + san.leaks(new_rel):
-            leaks.append((new_rel, key))
-        out = staging / new_rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(encode(clean, enc))
+        if san_p is not None and staging_p is not None and is_personal_file(rel, text, proj):
+            put("personal", rel, text, enc, san_p, staging_p)
+            written_p += 1
+            continue
+        if san_p is not None and rel.lower().endswith(".md"):
+            text, moved = split_md_personal(text)
+            if moved:
+                moved_md.append(f"<!-- from {rel} -->\n\n{moved.rstrip()}\n")
+        put("main", rel, text, enc, san, staging)
         written += 1
-    return {"written": written, "undecodable": skipped, "bundled": bundled, "counts": dict(counts), "leaks": leaks}
+    if moved_md and san_p is not None and staging_p is not None:
+        put("personal", "NOTES.md", "\n".join(moved_md), "utf-8", san_p, staging_p)
+        written_p += 1
+    return {"written": written, "personal_written": written_p, "undecodable": skipped, "bundled": bundled,
+            "counts": dict(counts), "leaks": leaks}
 
 
 def sync_tree(src: Path, dst: Path) -> None:
@@ -539,49 +647,49 @@ def sync_tree(src: Path, dst: Path) -> None:
             pass
 
 
-def ensure_mirror(repo: str) -> Path:
-    d = MIRROR_ROOT / repo
+def ensure_mirror(repo: str, acct: str | None = None) -> Path:
+    acct = acct or OWNER
+    d = mirror_dir(repo, acct)
     if not (d / ".git").is_dir():
         d.mkdir(parents=True, exist_ok=True)
-        git(["init", "-b", "main"], d)
-        git(["remote", "add", "origin", f"https://github.com/{CFG['owner']}/{repo}.git"], d)
-    git(["config", "--local", "user.name", CFG["author_name"]], d)
-    git(["config", "--local", "user.email", CFG["author_email"]], d)
-    git(["config", "--local", "--replace-all", "credential.helper", ""], d)
-    git(["config", "--local", "--add", "credential.helper", f"!'{CFG['gh']}' auth git-credential"], d)
-    git(["config", "--local", "core.autocrlf", "false"], d)
-    git(["config", "--local", "core.quotepath", "false"], d)
+        git(["init", "-b", "main"], d, acct=acct)
+        git(["remote", "add", "origin", f"https://github.com/{acct}/{repo}.git"], d, acct=acct)
+    ensure_mirror_config(d, acct)
+    git(["config", "--local", "core.autocrlf", "false"], d, acct=acct)
+    git(["config", "--local", "core.quotepath", "false"], d, acct=acct)
     return d
 
 
-def ensure_remote(repo: str) -> dict:
-    full = f"{CFG['owner']}/{repo}"
-    r = run([CFG["gh"], "repo", "view", full, "--json", "visibility,url"], env=GIT_ENV, timeout=120)
+def ensure_remote(repo: str, acct: str | None = None) -> dict:
+    acct = acct or OWNER
+    full = f"{acct}/{repo}"
+    env = acct_env(acct)
+    r = run([CFG["gh"], "repo", "view", full, "--json", "visibility,url"], env=env, timeout=120)
     if r.returncode == 0:
         return json.loads(r.stdout)
     err = (r.stderr or "").lower()
     if "could not resolve" not in err and "not found" not in err:
         raise RuntimeError(f"gh repo view failed: {r.stderr.strip()[:300]}")
     r = run([CFG["gh"], "repo", "create", full, "--private", "--description", "Sanitized mirror, synced automatically"],
-            env=GIT_ENV, timeout=120)
+            env=env, timeout=120)
     if r.returncode != 0:
         raise RuntimeError(f"gh repo create failed: {r.stderr.strip()[:300]}")
     return {"visibility": "PRIVATE", "url": f"https://github.com/{full}", "created": True}
 
 
-def commit_and_push(mirror: Path, prev: dict) -> tuple[str, bool]:
-    git(["add", "-A"], mirror)
-    st = git(["status", "--porcelain"], mirror).stdout.splitlines()
+def commit_and_push(mirror: Path, prev: dict, acct: str | None = None) -> tuple[str, bool]:
+    git(["add", "-A"], mirror, acct=acct)
+    st = git(["status", "--porcelain"], mirror, acct=acct).stdout.splitlines()
     committed = False
     if st:
         names = [line[3:] for line in st[:20]]
         more = f"\n... and {len(st) - 20} more" if len(st) > 20 else ""
         msg = f"sync: {len(st)} files\n\n" + "\n".join(names) + more
-        git(["commit", "-q", "-m", msg], mirror)
+        git(["commit", "-q", "-m", msg], mirror, acct=acct)
         committed = True
-    head = git(["rev-parse", "HEAD"], mirror, check=False).stdout.strip()
+    head = git(["rev-parse", "HEAD"], mirror, check=False, acct=acct).stdout.strip()
     if head and head != prev.get("pushed_sha"):
-        r = git(["push", "-u", "origin", "main"], mirror, check=False, timeout=900)
+        r = git(["push", "-u", "origin", "main"], mirror, check=False, timeout=900, acct=acct)
         if r.returncode != 0:
             raise RuntimeError(f"push failed: {(r.stderr or r.stdout).strip()[:300]}")
     return head, committed
@@ -595,12 +703,13 @@ def project_marker(files, extra: str) -> str:
     return h.hexdigest()
 
 
-def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry: bool, force: bool) -> dict:
+def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry: bool, force: bool,
+                 san_p: Sanitizer | None = None) -> dict:
     name = proj["name"]
     prev = state.get("projects", {}).get(name, {})
     rec = {"path": proj["path"], "path_norm": norm_path(proj["path"]), "auto": bool(proj.get("auto")),
            "files": len(files), "last_seen": stamp_text()}
-    for k in ("pushed_sha", "last_push", "url", "visibility", "first_push", "marker", "counts"):
+    for k in ("pushed_sha", "last_push", "url", "visibility", "first_push", "marker", "counts", "personal"):
         if k in prev:
             rec[k] = prev[k]
     marker = project_marker(files, salt + json.dumps(proj, sort_keys=True))
@@ -611,9 +720,11 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
         rec["status"] = "没变"
         return rec
     staging = STAGING_ROOT / name
+    staging_p = STAGING_ROOT / f"_{PERSONAL_ACCT}-{name}" if san_p is not None else None
     try:
-        built = build_staging(files, san, staging)
+        built = build_staging(files, san, staging, proj, san_p, staging_p)
         rec["counts"] = built["counts"]
+        rec["personal_written"] = built["personal_written"]
         rec["written"] = built["written"]
         rec["undecodable"] = built["undecodable"]
         rec["bundled"] = built["bundled"]
@@ -622,16 +733,21 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
             rec["blocked"] = sorted({f"{k} @ {f}" for f, k in built["leaks"]})[:20]
             return rec
         report = STAGING_ROOT / f"_gitleaks-{name}.json"
-        findings = gitleaks_scan(staging, report)
-        rec["gitleaks_first"] = len(findings)
-        if findings:
-            rec["gitleaks_redacted"] = redact_findings(staging, findings)
-            findings = gitleaks_scan(staging, report)
+        trees = [("", staging)]
+        if staging_p is not None and staging_p.is_dir():
+            trees.append(("[personal] ", staging_p))
+        for tag, tree in trees:
+            findings = gitleaks_scan(tree, report)
+            if tag == "":
+                rec["gitleaks_first"] = len(findings)
             if findings:
-                rec["status"] = "拦住：gitleaks 仍报密钥"
-                rec["blocked"] = sorted({f"{f.get('RuleID')} @ {finding_path(staging, f).relative_to(staging).as_posix()}:{f.get('StartLine')}"
-                                         for f in findings})[:20]
-                return rec
+                rec["gitleaks_redacted"] = rec.get("gitleaks_redacted", 0) + redact_findings(tree, findings)
+                findings = gitleaks_scan(tree, report)
+                if findings:
+                    rec["status"] = "拦住：gitleaks 仍报密钥"
+                    rec["blocked"] = sorted({f"{tag}{f.get('RuleID')} @ {finding_path(tree, f).relative_to(tree).as_posix()}:{f.get('StartLine')}"
+                                             for f in findings})[:20]
+                    return rec
         if dry:
             rec["status"] = "试跑通过（没推）"
             return rec
@@ -639,6 +755,17 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
         sync_tree(staging, mirror)
         info = ensure_remote(name)
         head, committed = commit_and_push(mirror, prev)
+        prev_p = prev.get("personal") or {}
+        if staging_p is not None and (staging_p.is_dir() or prev_p.get("pushed_sha")):
+            repo_p = CFG.get("personal_repo_names", {}).get(name, name)
+            staging_p.mkdir(parents=True, exist_ok=True)
+            mirror_p = ensure_mirror(repo_p, PERSONAL_ACCT)
+            sync_tree(staging_p, mirror_p)
+            info_p = ensure_remote(repo_p, PERSONAL_ACCT)
+            head_p, committed_p = commit_and_push(mirror_p, prev_p, PERSONAL_ACCT)
+            rec["personal"] = {"repo": repo_p, "account": PERSONAL_ACCT, "files": built["personal_written"],
+                               "pushed_sha": head_p, "url": info_p.get("url"), "visibility": info_p.get("visibility"),
+                               "last_push": stamp_text() if committed_p or head_p != prev_p.get("pushed_sha") else prev_p.get("last_push")}
         rec.update({"marker": marker, "pushed_sha": head, "url": info.get("url"), "visibility": info.get("visibility")})
         if committed or head != prev.get("pushed_sha"):
             rec["last_push"] = stamp_text()
@@ -648,8 +775,10 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
             rec["status"] = "内容没变"
         return rec
     finally:
-        if staging.exists() and not dry:
-            shutil.rmtree(staging, ignore_errors=True)
+        if not dry:
+            for d in (staging, staging_p):
+                if d is not None and d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- proof timestamps
@@ -696,15 +825,272 @@ def stamp_heads(state: dict) -> str:
     info = ensure_remote("work-timestamps")
     prev = state.setdefault("timestamps", {})
     head, _ = commit_and_push(ts, prev)
-    prev.update({"pushed_sha": head, "url": info.get("url"), "last": stamp_text()})
+    prev.update({"pushed_sha": head, "url": info.get("url"), "visibility": info.get("visibility"), "last": stamp_text()})
     return msg
 
 
-def ensure_mirror_config(d: Path) -> None:
-    git(["config", "--local", "user.name", CFG["author_name"]], d)
-    git(["config", "--local", "user.email", CFG["author_email"]], d)
-    git(["config", "--local", "--replace-all", "credential.helper", ""], d)
-    git(["config", "--local", "--add", "credential.helper", f"!'{CFG['gh']}' auth git-credential"], d)
+def ensure_mirror_config(d: Path, acct: str | None = None) -> None:
+    a = account_cfg(acct)
+    git(["config", "--local", "user.name", a["author_name"]], d, acct=acct)
+    git(["config", "--local", "user.email", a["author_email"]], d, acct=acct)
+    git(["config", "--local", "--replace-all", "credential.helper", ""], d, acct=acct)
+    git(["config", "--local", "--add", "credential.helper", f"!'{CFG['gh']}' auth git-credential"], d, acct=acct)
+
+# ---------------------------------------------------------------- audit / publish
+
+AUDIT_PATH = STATE_DIR / "audit.json"
+
+
+def mirror_list(state: dict) -> list[dict]:
+    out = []
+    for n, p in sorted(state.get("projects", {}).items()):
+        if p.get("pushed_sha"):
+            out.append({"key": f"{OWNER}/{n}", "repo": n, "account": OWNER, "dir": mirror_dir(n), "personal": False,
+                        "project": n, "visibility": p.get("visibility")})
+        pp = p.get("personal") or {}
+        if pp.get("pushed_sha"):
+            out.append({"key": f"{pp['account']}/{pp['repo']}", "repo": pp["repo"], "account": pp["account"],
+                        "dir": mirror_dir(pp["repo"], pp["account"]), "personal": True, "project": n,
+                        "visibility": pp.get("visibility")})
+    ts = state.get("timestamps", {})
+    if ts.get("pushed_sha"):
+        out.append({"key": f"{OWNER}/work-timestamps", "repo": "work-timestamps", "account": OWNER,
+                    "dir": MIRROR_ROOT / "_timestamps", "personal": False, "project": "", "visibility": ts.get("visibility")})
+    return out
+
+
+def live_visibility() -> dict[str, str]:
+    """owner/repo -> PUBLIC/PRIVATE as GitHub reports it now (one call per account)."""
+    vis: dict[str, str] = {}
+    for acct in {OWNER, PERSONAL_ACCT} - {""}:
+        r = run([CFG["gh"], "repo", "list", acct, "--limit", "500", "--json", "name,visibility"], env=acct_env(acct), timeout=120)
+        if r.returncode == 0:
+            for item in json.loads(r.stdout or "[]"):
+                vis[f"{acct}/{item['name']}"] = item["visibility"]
+    return vis
+
+
+def readme_line(d: Path) -> str:
+    for name in ("README.md", "readme.md"):
+        f = d / name
+        if f.is_file():
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                t = line.strip().lstrip("#").strip()
+                if t and not t.startswith(("<", "!", "[", "```", "|")):
+                    return t[:90]
+    return ""
+
+
+def audit_one(m: dict, san_owner: Sanitizer, san_p: Sanitizer) -> dict:
+    d = m["dir"]
+    acct = m["account"]
+    head = git(["rev-parse", "HEAD"], d, check=False, acct=acct).stdout.strip()
+    report = STAGING_ROOT / f"_audit-{m['account']}-{m['repo']}.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    r = run([CFG["gitleaks"], "git", str(d), "--report-format", "json", "--report-path", str(report),
+             "--no-banner", "--exit-code", "0", "--redact", "--log-level", "error"], timeout=900)
+    try:
+        findings = json.loads(report.read_text(encoding="utf-8") or "[]") if report.exists() else []
+    finally:
+        report.unlink(missing_ok=True)
+    history = git(["log", "-p", "--all", "--no-color", "--format=%H %an <%ae>%n%B"], d, timeout=900, acct=acct).stdout
+    sz = san_p if m["personal"] else san_owner
+    leak_keys = sorted(set(sz.leaks(history)))
+    markers = 0 if m["personal"] or not PERSONAL_RX else len(PERSONAL_RX.findall(history))
+    problems = []
+    if r.returncode != 0:
+        problems.append(f"gitleaks 没跑成：{(r.stderr or r.stdout).strip()[:120]}")
+    if findings:
+        problems.append(f"gitleaks 在历史里报 {len(findings)} 处：" + "，".join(
+            sorted({f"{f.get('RuleID')} @ {f.get('File')}" for f in findings})[:3]))
+    if leak_keys:
+        problems.append("历史里还有没脱敏的：" + "、".join(leak_keys))
+    if markers:
+        problems.append(f"历史里有成人/私人站名 {markers} 处（仓库私有时可 squash 清掉，公开的只能删库重建）")
+    commits = git(["rev-list", "--all", "--count"], d, check=False, acct=acct).stdout.strip()
+    mds = [x for x in git(["ls-files", "*.md"], d, check=False, acct=acct).stdout.split("\n") if x]
+    return {"head": head, "version": AUDIT_VERSION, "checked": stamp_text(), "ok": not problems, "problems": problems,
+            "commits": int(commits or 0), "md_files": len(mds), "about": readme_line(d), "account": acct,
+            "repo": m["repo"], "personal": m["personal"], "project": m["project"]}
+
+
+def make_sanitizers(env_files: list[str] | None = None) -> tuple[Sanitizer, Sanitizer, str]:
+    pii = load_json(PRIVATE_DIR / "pii.json", {})
+    secrets = collect_secrets(env_files or [])
+    salt = SANITIZER_VERSION + hashlib.sha1(json.dumps(pii, sort_keys=True).encode()).hexdigest() \
+        + hashlib.sha1("\n".join(secrets).encode()).hexdigest() \
+        + hashlib.sha1(json.dumps([PERSONAL_ACCT, CFG.get("personal_markers"), PERSONAL_PLACEHOLDER]).encode()).hexdigest()
+    return owner_sanitizer(pii, secrets), personal_sanitizer(pii, secrets), salt
+
+
+def run_audit(state: dict, san_owner: Sanitizer, san_p: Sanitizer, salt: str, force: bool = False,
+              only: str | None = None) -> dict:
+    cache = load_json(AUDIT_PATH, {})
+    vis = live_visibility()
+    results = {}
+    for m in mirror_list(state):
+        if only and m["repo"] != only:
+            if m["key"] in cache.get("repos", {}):
+                results[m["key"]] = cache["repos"][m["key"]]
+            continue
+        if not (m["dir"] / ".git").is_dir():
+            continue
+        prev = cache.get("repos", {}).get(m["key"], {})
+        head = git(["rev-parse", "HEAD"], m["dir"], check=False, acct=m["account"]).stdout.strip()
+        if not force and prev.get("head") == head and prev.get("version") == AUDIT_VERSION and prev.get("salt") == salt:
+            res = prev
+        else:
+            try:
+                res = audit_one(m, san_owner, san_p)
+            except Exception as e:  # noqa: BLE001
+                res = {"head": head, "ok": False, "problems": [f"检查出错：{str(e)[:150]}"], "account": m["account"],
+                       "repo": m["repo"], "personal": m["personal"], "project": m["project"], "checked": stamp_text()}
+            res["salt"] = salt
+        res["visibility"] = vis.get(m["key"]) or m.get("visibility") or "?"
+        results[m["key"]] = res
+    out = {"checked": stamp_text(), "repos": results}
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    AUDIT_PATH.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_audit_md(out)
+    # keep status.json visibility in step with GitHub
+    for key, res in results.items():
+        acct, repo = key.split("/", 1)
+        for n, p in state.get("projects", {}).items():
+            if acct == OWNER and n == repo:
+                p["visibility"] = res["visibility"]
+            pp = p.get("personal") or {}
+            if pp.get("account") == acct and pp.get("repo") == repo:
+                pp["visibility"] = res["visibility"]
+        if acct == OWNER and repo == "work-timestamps":
+            state.setdefault("timestamps", {})["visibility"] = res["visibility"]
+    return out
+
+
+def audit_problems(audit: dict) -> list[str]:
+    """Lines for STATUS 要处理的: anything wrong in a public repo, and leaks/secrets anywhere."""
+    lines = []
+    for key, r in audit.get("repos", {}).items():
+        if r.get("ok"):
+            continue
+        public = str(r.get("visibility", "")).upper() == "PUBLIC"
+        serious = [x for x in r.get("problems", []) if not x.startswith("历史里有成人")]
+        if public or serious:
+            lines.append(f"{key}（{'公开！' if public else '私有'}）：" + "；".join(r.get("problems", [])))
+    return lines
+
+
+def write_audit_md(audit: dict) -> None:
+    repos = audit.get("repos", {})
+    def row(key, r):
+        about = f" — {r['about']}" if r.get("about") else ""
+        return f"- `{key}`{about}（{r.get('commits', '?')} 个提交，{r.get('md_files', 0)} 个 .md）"
+    can_owner = [row(k, r) for k, r in sorted(repos.items()) if r.get("ok") and not r.get("personal")
+                 and str(r.get("visibility")).upper() != "PUBLIC"]
+    can_personal = [row(k, r) for k, r in sorted(repos.items()) if r.get("ok") and r.get("personal")
+                    and str(r.get("visibility")).upper() != "PUBLIC"]
+    bad = [f"- `{k}`（{'公开' if str(r.get('visibility')).upper() == 'PUBLIC' else '私有'}）：" + "；".join(r.get("problems", []))
+           for k, r in sorted(repos.items()) if not r.get("ok")]
+    pub = [f"- `{k}`：{'没问题' if r.get('ok') else '有问题，见上面'}（查于 {r.get('checked', '?')}）"
+           for k, r in sorted(repos.items()) if str(r.get("visibility")).upper() == "PUBLIC"]
+    lines = ["# 公开前检查（repo-autopush audit）", "",
+             f"- 检查时间：{audit.get('checked')}。每个仓库查整段 git 历史：gitleaks 密钥、个人信息/健康词残留，"
+             f"{OWNER} 上的仓库另查成人/私人站名。",
+             f"- 公开只在三日复盘里由你点名后执行：`python repo_autopush.py publish <仓库名>`（检查不过会拒绝）。", "",
+             f"## 可以公开，放在 {OWNER}（求职用）", ""] + (can_owner or ["- 没有"]) + [
+             "", f"## 可以公开，放在 {PERSONAL_ACCT}（成人/私人向，和 {OWNER} 不关联）", ""] + (can_personal or ["- 没有"]) + [
+             "", "## 脱敏没到位，先别公开", ""] + (bad or ["- 没有"]) + [
+             "", "## 已经公开的，每天继续盯", ""] + (pub or ["- 还没有公开的"])
+    (STATE_DIR / "AUDIT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def find_mirror(state: dict, repo: str, acct: str | None) -> dict | None:
+    hits = [m for m in mirror_list(state) if m["repo"] == repo and (not acct or m["account"] == acct)]
+    if len(hits) > 1:
+        print(f"{repo} 在两个账号都有，加 --account {OWNER} 或 --account {PERSONAL_ACCT}")
+        return None
+    return hits[0] if hits else None
+
+
+def cmd_audit(args) -> int:
+    state = load_json(STATE_DIR / "status.json", {"projects": {}})
+    env_files: list[str] = []
+    for p in CFG.get("projects", []) + discover(state)[0]:
+        if Path(p["path"]).is_dir():
+            env_files += walk_project(Path(p["path"]), p)[1]
+    so, sp, salt = make_sanitizers(env_files)
+    out = run_audit(state, so, sp, salt, force=args.force)
+    (STATE_DIR / "status.json").write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    print((STATE_DIR / "AUDIT.md").read_text(encoding="utf-8"))
+    return 0 if not audit_problems(out) else 1
+
+
+def cmd_publish(args) -> int:
+    state = load_json(STATE_DIR / "status.json", {"projects": {}})
+    m = find_mirror(state, args.repo, args.account)
+    if not m:
+        print(f"没找到镜像仓库：{args.repo}")
+        return 2
+    env_files: list[str] = []
+    if m["project"]:
+        proj = next((p for p in CFG.get("projects", []) + discover(state)[0] if p["name"] == m["project"]), None)
+        if proj and Path(proj["path"]).is_dir():
+            env_files = walk_project(Path(proj["path"]), proj)[1]
+    so, sp, _salt = make_sanitizers(env_files)
+    res = audit_one(m, so, sp)
+    if not res["ok"]:
+        print(f"不公开 {m['key']}：" + "；".join(res["problems"]))
+        return 1
+    r = run([CFG["gh"], "repo", "edit", m["key"], "--visibility", "public", "--accept-visibility-change-consequences"],
+            env=acct_env(m["account"]), timeout=120)
+    if r.returncode != 0:
+        print(f"gh repo edit 失败：{(r.stderr or r.stdout).strip()[:300]}")
+        return 1
+    log(f"publish: {m['key']} made public (audit clean at {res['head'][:8]})")
+    cache = load_json(AUDIT_PATH, {"repos": {}})
+    res["visibility"] = "PUBLIC"
+    cache.setdefault("repos", {})[m["key"]] = {**cache["repos"].get(m["key"], {}), **res}
+    AUDIT_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    for n, p in state.get("projects", {}).items():
+        if not m["personal"] and n == m["repo"]:
+            p["visibility"] = "PUBLIC"
+        if m["personal"] and (p.get("personal") or {}).get("repo") == m["repo"]:
+            p["personal"]["visibility"] = "PUBLIC"
+    (STATE_DIR / "status.json").write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"已公开：https://github.com/{m['key']}")
+    return 0
+
+
+def cmd_squash(args) -> int:
+    state = load_json(STATE_DIR / "status.json", {"projects": {}})
+    m = find_mirror(state, args.repo, args.account)
+    if not m:
+        print(f"没找到镜像仓库：{args.repo}")
+        return 2
+    vis = live_visibility().get(m["key"], "?")
+    if vis != "PRIVATE":
+        print(f"{m['key']} 现在是 {vis}，只有私有仓库才能改写历史")
+        return 1
+    d, a = m["dir"], m["account"]
+    if git(["status", "--porcelain"], d, acct=a).stdout.strip():
+        print("镜像里有没提交的改动，先跑一次 run")
+        return 1
+    git(["checkout", "-q", "--orphan", "squash-tmp"], d, acct=a)
+    git(["commit", "-q", "-m", "snapshot: history squashed while private"], d, acct=a)
+    git(["branch", "-D", "main"], d, acct=a)
+    git(["branch", "-m", "main"], d, acct=a)
+    git(["push", "-f", "-u", "origin", "main"], d, timeout=900, acct=a)
+    git(["reflog", "expire", "--expire=now", "--all"], d, acct=a)
+    git(["gc", "-q", "--prune=now"], d, timeout=900, acct=a)
+    head = git(["rev-parse", "HEAD"], d, acct=a).stdout.strip()
+    for n, p in state.get("projects", {}).items():
+        if not m["personal"] and n == m["repo"]:
+            p["pushed_sha"] = head
+        if m["personal"] and (p.get("personal") or {}).get("repo") == m["repo"]:
+            p["personal"]["pushed_sha"] = head
+    (STATE_DIR / "status.json").write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    log(f"squash: {m['key']} history replaced by one snapshot {head[:8]}")
+    print(f"{m['key']}：历史已压成 1 个提交 {head[:8]}")
+    return 0
 
 
 # ---------------------------------------------------------------- status
@@ -717,12 +1103,14 @@ def write_status(state: dict, run_info: dict) -> None:
     lines.append(f"- 上次运行：{run_info['started']}，耗时 {run_info['seconds']} 秒，{'试跑（没推）' if run_info['dry'] else '正式'}")
     lines.append(f"- 上次全部成功：{state.get('last_ok', '还没有')}")
     lines.append(f"- 时间戳：{run_info.get('stamp', '没运行')}")
+    lines.append(f"- 公开前检查：{run_info.get('audit', '没运行')}（详情 AUDIT.md）")
     blocked = [(n, p) for n, p in projects.items() if str(p.get("status", "")).startswith(("拦住", "出错"))]
     lines += ["", "## 要处理的（被拦住或出错）", ""]
-    if blocked:
-        for n, p in blocked:
-            lines.append(f"- {n}：{p['status']}；" + "；".join(p.get("blocked", [])[:5] or [p.get("error", "")]))
-    else:
+    for n, p in blocked:
+        lines.append(f"- {n}：{p['status']}；" + "；".join(p.get("blocked", [])[:5] or [p.get("error", "")]))
+    for line in run_info.get("audit_problems", []):
+        lines.append(f"- 检查：{line}")
+    if not blocked and not run_info.get("audit_problems"):
         lines.append("- 没有")
     new = run_info.get("new", [])
     lines += ["", "## 这次新加的项目", ""] + ([f"- {n}" for n in new] or ["- 没有"])
@@ -737,13 +1125,15 @@ def write_status(state: dict, run_info: dict) -> None:
     lines += ["", f"## 超过 {stale_days} 天没新推送的", ""] + (stale or ["- 没有"])
     cands = run_info.get("candidates", [])
     lines += ["", "## 候选（没自动传）", ""] + ([f"- {c['name']}：{c['why']}" for c in cands] or ["- 没有"])
-    lines += ["", "## 全部项目", "", "| 项目 | 状态 | 文件 | 替换 | 公开? | 上次推送 |", "|---|---|---|---|---|---|"]
+    lines += ["", "## 全部项目", "", f"| 项目 | 状态 | 文件 | 替换 | 公开? | 上次推送 | 分到 {PERSONAL_ACCT} |", "|---|---|---|---|---|---|---|"]
     for n in sorted(projects):
         p = projects[n]
         c = p.get("counts", {})
         repl = ", ".join(f"{k} {v}" for k, v in sorted(c.items())) or "0"
         vis = "公开" if str(p.get("visibility", "")).upper() == "PUBLIC" else "私有" if p.get("visibility") else "-"
-        lines.append(f"| {n} | {p.get('status', '')} | {p.get('files', 0)} | {repl} | {vis} | {p.get('last_push', '-')} |")
+        pp = p.get("personal") or {}
+        lines.append(f"| {n} | {p.get('status', '')} | {p.get('files', 0)} | {repl} | {vis} | {p.get('last_push', '-')} | "
+                     f"{pp.get('files', 0) if pp else '-'} |")
     (STATE_DIR / "STATUS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -763,7 +1153,6 @@ def cmd_run(args) -> int:
     run_info = {"started": started, "dry": args.dry_run, "new": []}
     ok = True
     try:
-        pii = load_json(PRIVATE_DIR / "pii.json", {})
         auto, _skipped, candidates = discover(state)
         run_info["candidates"] = candidates
         projects = list(CFG.get("projects", [])) + auto
@@ -780,16 +1169,14 @@ def cmd_run(args) -> int:
             files, envs = walk_project(root, p)
             env_files += envs
             walked.append((p, files))
-        secrets = collect_secrets(env_files)
-        san = Sanitizer(pii, secrets)
-        salt = SANITIZER_VERSION + hashlib.sha1(json.dumps(pii, sort_keys=True).encode()).hexdigest() \
-            + hashlib.sha1("\n".join(secrets).encode()).hexdigest()
-        log(f"run start: {len(walked)} projects, {len(secrets)} secret values loaded, dry={args.dry_run}")
+        san, san_pers, salt = make_sanitizers(env_files)
+        san_p = san_pers if PERSONAL_RX else None
+        log(f"run start: {len(walked)} projects, personal routing={'on' if san_p else 'off'}, dry={args.dry_run}")
         for p, files in walked:
             name = p["name"]
             is_new = name not in state["projects"] or not state["projects"][name].get("pushed_sha")
             try:
-                rec = sync_project(p, files, san, salt, state, args.dry_run, args.force)
+                rec = sync_project(p, files, san, salt, state, args.dry_run, args.force, san_p)
             except Exception as e:  # noqa: BLE001
                 rec = dict(state["projects"].get(name, {}))
                 rec.update({"status": "出错", "error": str(e)[:300], "path": p["path"], "path_norm": norm_path(p["path"]),
@@ -811,6 +1198,17 @@ def cmd_run(args) -> int:
             except Exception as e:  # noqa: BLE001
                 run_info["stamp"] = f"出错：{str(e)[:200]}"
                 log(f"timestamps: ERROR {e}")
+            try:
+                t_a = time.time()
+                audit = run_audit(state, san, san_pers, salt)
+                probs = audit_problems(audit)
+                run_info["audit_problems"] = probs
+                n_ok = sum(1 for r in audit["repos"].values() if r.get("ok"))
+                run_info["audit"] = f"{n_ok}/{len(audit['repos'])} 个仓库干净，{len(probs)} 个要处理（{round(time.time() - t_a, 1)} 秒）"
+                log(f"audit: {run_info['audit']}")
+            except Exception as e:  # noqa: BLE001
+                run_info["audit"] = f"出错：{str(e)[:200]}"
+                log(f"audit: ERROR {traceback.format_exc(limit=2).strip()[-300:]}")
         if ok and not args.dry_run:
             state["last_ok"] = started
     finally:
@@ -853,8 +1251,7 @@ def cmd_precheck(args) -> int:
     if not (mirror / ".git").is_dir():
         print(f"没有这个镜像：{mirror}")
         return 2
-    pii = load_json(PRIVATE_DIR / "pii.json", {})
-    san = Sanitizer(pii, collect_secrets([]))
+    san = make_sanitizers()[0]
     report = STAGING_ROOT / f"_precheck-{args.repo}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     r = run([CFG["gitleaks"], "git", str(mirror), "--report-format", "json", "--report-path", str(report),
@@ -873,8 +1270,7 @@ def cmd_precheck(args) -> int:
     print(f"要人工过一眼的 .md 文件（{len(mds)} 个）：")
     for m in mds[:60]:
         print(f"  {m}")
-    print("\n确认没问题后由你本人执行（脚本从不自动公开）：")
-    print(f'  "{CFG["gh"]}" repo edit {CFG["owner"]}/{args.repo} --visibility public --accept-visibility-change-consequences')
+    print("\n公开：只在三日复盘里你点名后执行 `python repo_autopush.py publish <仓库名>`（会先重查一遍）")
     return 0
 
 
@@ -888,8 +1284,15 @@ def main() -> int:
     sub.add_parser("discover")
     pc = sub.add_parser("precheck")
     pc.add_argument("repo")
+    pa = sub.add_parser("audit")
+    pa.add_argument("--force", action="store_true")
+    for name in ("publish", "squash"):
+        sp = sub.add_parser(name)
+        sp.add_argument("repo")
+        sp.add_argument("--account")
     args = ap.parse_args()
-    return {"run": cmd_run, "discover": cmd_discover, "precheck": cmd_precheck}[args.cmd](args)
+    return {"run": cmd_run, "discover": cmd_discover, "precheck": cmd_precheck, "audit": cmd_audit,
+            "publish": cmd_publish, "squash": cmd_squash}[args.cmd](args)
 
 
 if __name__ == "__main__":
