@@ -316,9 +316,34 @@ def encode(text: str, enc: str) -> bytes:
     return text.encode(enc)
 
 
+def persistent_env() -> dict[str, str]:
+    if os.name != "nt":
+        return dict(os.environ)
+    import winreg
+    out: dict[str, str] = {}
+    for root, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                i = 0
+                while True:
+                    try:
+                        name, val, _ = winreg.EnumValue(key, i)
+                    except OSError:
+                        break
+                    if isinstance(val, str):
+                        out[name] = val
+                    i += 1
+        except OSError:
+            continue
+    return out
+
+
 def collect_secrets(env_files: list[str]) -> list[str]:
     vals: set[str] = set()
-    for k, v in os.environ.items():
+    # persistent user+machine variables only: the same set whether the run comes from the
+    # scheduled task or an agent shell, so the change marker does not flip between the two
+    for k, v in persistent_env().items():
         if SECRET_KEY_RE.search(k) and v and len(v.strip()) >= 12 and ";" not in v:
             vals.add(v.strip())
     for path in env_files:
