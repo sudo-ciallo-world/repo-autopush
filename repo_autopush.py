@@ -15,7 +15,7 @@ Commands:
   audit [--force]                           check every mirror's history; writes state/AUDIT.md
   precheck REPO                             print one mirror's history check in detail
   publish REPO [--account A]                make a repo public (only after the owner picked it)
-  squash REPO [--account A]                 replace a PRIVATE repo's history with one snapshot commit
+  rebuild REPO --yes [--account A]          delete a PRIVATE repo on GitHub and recreate it clean (owner's OK)
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 STATE_DIR = HERE / "state"
 PRIVATE_DIR = HERE / "private"
 SANITIZER_VERSION = "2"
-AUDIT_VERSION = "1"
+AUDIT_VERSION = "3"
 NOWIN = 0x08000000  # CREATE_NO_WINDOW; never combined with DETACHED_PROCESS
 
 CODE_EXT = {
@@ -677,6 +677,16 @@ def ensure_remote(repo: str, acct: str | None = None) -> dict:
     return {"visibility": "PRIVATE", "url": f"https://github.com/{full}", "created": True}
 
 
+def fresh_history_if_recreated(repo: str, info: dict, acct: str | None = None) -> None:
+    """A repo that had to be created again on GitHub (deleted there to drop old history)
+    must never get the old local history pushed back: start the mirror's history over."""
+    d = mirror_dir(repo, acct or OWNER)
+    if info.get("created") and git(["rev-parse", "-q", "--verify", "HEAD"], d, check=False, acct=acct).returncode == 0:
+        shutil.rmtree(d / ".git", onerror=_rm_readonly)
+        ensure_mirror(repo, acct)
+        log(f"{acct or OWNER}/{repo}: repo was missing on GitHub, local history dropped before pushing")
+
+
 def commit_and_push(mirror: Path, prev: dict, acct: str | None = None) -> tuple[str, bool]:
     git(["add", "-A"], mirror, acct=acct)
     st = git(["status", "--porcelain"], mirror, acct=acct).stdout.splitlines()
@@ -754,6 +764,7 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
         mirror = ensure_mirror(name)
         sync_tree(staging, mirror)
         info = ensure_remote(name)
+        fresh_history_if_recreated(name, info)
         head, committed = commit_and_push(mirror, prev)
         prev_p = prev.get("personal") or {}
         if staging_p is not None and (staging_p.is_dir() or prev_p.get("pushed_sha")):
@@ -762,6 +773,7 @@ def sync_project(proj: dict, files, san: Sanitizer, salt: str, state: dict, dry:
             mirror_p = ensure_mirror(repo_p, PERSONAL_ACCT)
             sync_tree(staging_p, mirror_p)
             info_p = ensure_remote(repo_p, PERSONAL_ACCT)
+            fresh_history_if_recreated(repo_p, info_p, PERSONAL_ACCT)
             head_p, committed_p = commit_and_push(mirror_p, prev_p, PERSONAL_ACCT)
             rec["personal"] = {"repo": repo_p, "account": PERSONAL_ACCT, "files": built["personal_written"],
                                "pushed_sha": head_p, "url": info_p.get("url"), "visibility": info_p.get("visibility"),
@@ -893,9 +905,9 @@ def audit_one(m: dict, san_owner: Sanitizer, san_p: Sanitizer) -> dict:
         findings = json.loads(report.read_text(encoding="utf-8") or "[]") if report.exists() else []
     finally:
         report.unlink(missing_ok=True)
-    history = git(["log", "-p", "--all", "--no-color", "--format=%H %an <%ae>%n%B"], d, timeout=900, acct=acct).stdout
+    history = git(["log", "-p", "--all", "--no-color", "--format=%H%n%B"], d, timeout=900, acct=acct).stdout
     sz = san_p if m["personal"] else san_owner
-    leak_keys = sorted(set(sz.leaks(history)))
+    leak_keys = sorted(set(sz.leaks(history)) - {"personal"})  # site names are counted on their own line below
     markers = 0 if m["personal"] or not PERSONAL_RX else len(PERSONAL_RX.findall(history))
     problems = []
     if r.returncode != 0:
@@ -906,7 +918,7 @@ def audit_one(m: dict, san_owner: Sanitizer, san_p: Sanitizer) -> dict:
     if leak_keys:
         problems.append("历史里还有没脱敏的：" + "、".join(leak_keys))
     if markers:
-        problems.append(f"历史里有成人/私人站名 {markers} 处（仓库私有时可 squash 清掉，公开的只能删库重建）")
+        problems.append(f"历史里有成人/私人站名 {markers} 处（只能删库重建：squash 不够，GitHub 凭提交号仍能打开旧提交；私有时跑 rebuild，要你同意）")
     commits = git(["rev-list", "--all", "--count"], d, check=False, acct=acct).stdout.strip()
     mds = [x for x in git(["ls-files", "*.md"], d, check=False, acct=acct).stdout.split("\n") if x]
     return {"head": head, "version": AUDIT_VERSION, "checked": stamp_text(), "ok": not problems, "problems": problems,
@@ -1060,37 +1072,54 @@ def cmd_publish(args) -> int:
     return 0
 
 
-def cmd_squash(args) -> int:
+def _rm_readonly(func, path, _exc):
+    os.chmod(path, 0o666)
+    func(path)
+
+
+def cmd_rebuild(args) -> int:
+    """Delete a PRIVATE repo on GitHub and push it again from a fresh history.
+    Squash is not enough: GitHub keeps force-pushed commits reachable by SHA until Support purges them."""
     state = load_json(STATE_DIR / "status.json", {"projects": {}})
     m = find_mirror(state, args.repo, args.account)
-    if not m:
-        print(f"没找到镜像仓库：{args.repo}")
+    if not m or not m["project"]:
+        print(f"没找到可重建的镜像仓库：{args.repo}")
         return 2
-    vis = live_visibility().get(m["key"], "?")
-    if vis != "PRIVATE":
-        print(f"{m['key']} 现在是 {vis}，只有私有仓库才能改写历史")
+    a = m["account"]
+    vis = live_visibility().get(m["key"])
+    if vis is None:
+        r = run([CFG["gh"], "repo", "view", m["key"], "--json", "name"], env=acct_env(a), timeout=60)
+        vis = "GONE" if r.returncode != 0 and "Could not resolve" in (r.stderr + r.stdout) else "?"
+    if vis not in ("PRIVATE", "GONE"):
+        print(f"{m['key']} 现在是 {vis}：公开过的内容删库也收不回，先告诉用户，不自动处理")
         return 1
-    d, a = m["dir"], m["account"]
-    if git(["status", "--porcelain"], d, acct=a).stdout.strip():
-        print("镜像里有没提交的改动，先跑一次 run")
+    if not args.yes:
+        print("删库不可逆：用户明确同意后加 --yes 再跑")
         return 1
-    git(["checkout", "-q", "--orphan", "squash-tmp"], d, acct=a)
-    git(["commit", "-q", "-m", "snapshot: history squashed while private"], d, acct=a)
-    git(["branch", "-D", "main"], d, acct=a)
-    git(["branch", "-m", "main"], d, acct=a)
-    git(["push", "-f", "-u", "origin", "main"], d, timeout=900, acct=a)
-    git(["reflog", "expire", "--expire=now", "--all"], d, acct=a)
-    git(["gc", "-q", "--prune=now"], d, timeout=900, acct=a)
-    head = git(["rev-parse", "HEAD"], d, acct=a).stdout.strip()
-    for n, p in state.get("projects", {}).items():
-        if not m["personal"] and n == m["repo"]:
-            p["pushed_sha"] = head
-        if m["personal"] and (p.get("personal") or {}).get("repo") == m["repo"]:
-            p["personal"]["pushed_sha"] = head
+    if vis == "PRIVATE":
+        st = run([CFG["gh"], "auth", "status"], env=acct_env(a), timeout=60)
+        if "delete_repo" not in (st.stdout + st.stderr):
+            cfg_dir = account_cfg(a).get("gh_config_dir", "")
+            print(f"{a} 的 gh 登录没有 delete_repo 权限。请用户二选一："
+                  f"\n  1) 终端跑 GH_CONFIG_DIR=\"{cfg_dir}\" gh auth refresh -h github.com -s delete_repo"
+                  f"\n  2) 网页打开 https://github.com/{m['key']}/settings 最下面 Delete this repository；删完再跑本命令")
+            return 1
+        r = run([CFG["gh"], "repo", "delete", m["key"], "--yes"], env=acct_env(a), timeout=120)
+        if r.returncode != 0:
+            print(f"删库失败：{(r.stderr or r.stdout).strip()[:200]}")
+            return 1
+    gd = m["dir"] / ".git"
+    if gd.exists():
+        shutil.rmtree(gd, onerror=_rm_readonly)
+    p = state["projects"].get(m["project"], {})
+    rec = p.get("personal") if m["personal"] else p
+    for k in ("pushed_sha", "url", "visibility", "first_push", "last_push"):
+        (rec or {}).pop(k, None)
+    p.pop("marker", None)
     (STATE_DIR / "status.json").write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-    log(f"squash: {m['key']} history replaced by one snapshot {head[:8]}")
-    print(f"{m['key']}：历史已压成 1 个提交 {head[:8]}")
-    return 0
+    log(f"rebuild: {m['key']} deleted on GitHub ({vis}), local history dropped; re-pushing {m['project']}")
+    print(f"{m['key']}：旧库已删，正在重新建库上传")
+    return cmd_run(argparse.Namespace(dry_run=False, only=m["project"], force=True))
 
 
 # ---------------------------------------------------------------- status
@@ -1286,13 +1315,15 @@ def main() -> int:
     pc.add_argument("repo")
     pa = sub.add_parser("audit")
     pa.add_argument("--force", action="store_true")
-    for name in ("publish", "squash"):
+    for name in ("publish", "rebuild"):
         sp = sub.add_parser(name)
         sp.add_argument("repo")
         sp.add_argument("--account")
+        if name == "rebuild":
+            sp.add_argument("--yes", action="store_true")
     args = ap.parse_args()
     return {"run": cmd_run, "discover": cmd_discover, "precheck": cmd_precheck, "audit": cmd_audit,
-            "publish": cmd_publish, "squash": cmd_squash}[args.cmd](args)
+            "publish": cmd_publish, "rebuild": cmd_rebuild}[args.cmd](args)
 
 
 if __name__ == "__main__":
